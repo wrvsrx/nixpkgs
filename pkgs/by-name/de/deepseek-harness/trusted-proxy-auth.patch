@@ -1,0 +1,280 @@
+diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
+index 94199b29..39ee7936 100644
+--- a/packages/bundle/web-app/cordis.patch.yml
++++ b/packages/bundle/web-app/cordis.patch.yml
+@@ -273,6 +273,9 @@
+ 
+     - id: authentication-token
+       name: '@deepseek-ai/dsh-host-authentication-token'
++      inject: [webStartup]
++      config:
++        trustedProxySecretFile: !!js ctx.webStartup.trustedProxySecretFile
+ 
+     # Raw Blob and ReadableStream uploads run independently of Connection's
+     # RPC and generation service.
+diff --git a/packages/bundle/web-app/src/startup.ts b/packages/bundle/web-app/src/startup.ts
+index 3152e085..118efdee 100644
+--- a/packages/bundle/web-app/src/startup.ts
++++ b/packages/bundle/web-app/src/startup.ts
+@@ -39,6 +39,8 @@ export interface WebStartupValues {
+   trustedHosts: string[]
+   /** Server certificate chain and unencrypted private key supplied together. */
+   tls?: TlsConfig
++  /** Private key file enabling exclusive trusted-proxy authentication. */
++  trustedProxySecretFile?: string
+ }
+ 
+ /** The web flag family, as commander parsed it. */
+@@ -50,6 +52,7 @@ interface WebOptions {
+   trustedHost?: string[]
+   tlsCert?: string
+   tlsKey?: string
++  trustedProxySecretFile?: string
+ }
+ 
+ /**
+@@ -65,6 +68,7 @@ function webCommand(): Command {
+     .option('--no-open', 'do not open the Web UI in the default browser')
+     .option('--port <port>', 'listen port; pass 0 to let the OS pick a free one')
+     .option('--public-url <url>', 'advertise this HTTP(S) root in the printed, opened, runtime-context, and DSH_WEB_URL forms; grants no trust')
++    .option('--trusted-proxy-secret-file <path>', 'require a private proxy header using the 256-bit hex key in this file; disables browser-token login')
+     .option('--trusted-host <authority...>', 'extra authority the /api browser-trust fence accepts (host or host:port; repeatable)')
+     .option('--tls-cert <file>', 'PEM server certificate chain; requires --tls-key')
+     .option('--tls-key <file>', 'unencrypted PEM private key; requires --tls-cert')
+@@ -118,6 +122,7 @@ export function apply(ctx: Context): void {
+       ...options.publicUrl !== undefined && { publicUrl: options.publicUrl },
+       ...tls !== undefined && { tls },
+       trustedHosts: options.trustedHost ?? [],
++      ...options.trustedProxySecretFile !== undefined && { trustedProxySecretFile: options.trustedProxySecretFile },
+     } satisfies WebStartupValues)
+   })
+   parseCmdline(ctx, program)
+diff --git a/packages/bundle/web-app/tests/startup.spec.ts b/packages/bundle/web-app/tests/startup.spec.ts
+index 9a7a01a5..dc90042b 100644
+--- a/packages/bundle/web-app/tests/startup.spec.ts
++++ b/packages/bundle/web-app/tests/startup.spec.ts
+@@ -94,6 +94,13 @@ export const apply = ctx => globalThis.__webStartupApply(ctx)
+ }
+ 
+ describe('web command-line provider', () => {
++  it('publishes the proxy key path without loading or disclosing the key', async () => {
++    const { values, observed } = await bootProvider(['--trusted-proxy-secret-file', '/run/credentials/dsh/proxy-key'])
++    expect(observed.exits).toEqual([])
++    expect(observed.out).toBe('')
++    expect(values?.trustedProxySecretFile).toBe('/run/credentials/dsh/proxy-key')
++  })
++
+   it('publishes each flag and releases direct service expressions', async () => {
+     const { values, observed } = await bootProvider([
+       '--host', '127.0.0.1',
+diff --git a/packages/host/authentication-token/src/index.ts b/packages/host/authentication-token/src/index.ts
+index 4c0b8889..e3ffb879 100644
+--- a/packages/host/authentication-token/src/index.ts
++++ b/packages/host/authentication-token/src/index.ts
+@@ -6,21 +6,25 @@ import { CONNECT_PATH } from '@deepseek-ai/dsh-client-connection'
+ import type { ConnectionTrustRequest, PeerScope } from '@deepseek-ai/dsh-client-connection'
+ import type {} from '@deepseek-ai/dsh-host-webserver'
+ import { BrowserAuth } from './browser-auth.ts'
++import { TrustedProxyAuth } from './trusted-proxy-auth.ts'
+ 
+ /** Stable plugin name. */
+ export const name = 'host-authentication-token'
+ /** Services owning request admission and the persistent signing key. */
+ export const inject = ['connection', 'connection.authentication', 'credentials']
+ 
+-/** Default browser and API cookie lifetime. */
++/** Default browser and API cookie lifetime, or exclusive proxy key file. */
+ export interface Config {
+   /** Absolute cookie lifetime in days; default 30. */
+   cookieMaxAgeDays: number
++  /** Private 256-bit hex key file; enables exclusive proxy authentication instead of browser cookies. */
++  trustedProxySecretFile?: string
+ }
+ 
+ /** Validate cookie lifetime before preparing the token implementation. */
+ export const Config: z<Config> = z.object({
+   cookieMaxAgeDays: z.natural().min(1).default(30),
++  trustedProxySecretFile: z.string(),
+ })
+ 
+ /**
+@@ -29,6 +33,44 @@ export const Config: z<Config> = z.object({
+  * @param config - validated browser and API cookie lifetime.
+  */
+ export async function apply(ctx: Context, config: Config): Promise<void> {
++  if (config.trustedProxySecretFile !== undefined) {
++    const proxyAuth = await TrustedProxyAuth.create(config.trustedProxySecretFile)
++    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
++    ctx.connection.authentication.register({
++      authenticate(request) {
++        return proxyAuth.isAuthenticated(request) ? peer : undefined
++      },
++    })
++    ctx.inject(['webServer'], (webCtx) => {
++      webCtx.on('webserver/request', async (request, response, next) => {
++        const facts: ConnectionTrustRequest = request
++        if (facts.socket?.destroyed || response.destroyed || facts.signal?.aborted) return
++        const url = new URL(request.url ?? '/', 'http://dsh.invalid')
++        if (url.pathname !== '/') {
++          await next()
++          return
++        }
++        const admission = webCtx.connection.admit(facts)
++        if ('rejection' in admission) {
++          response.writeHead(admission.rejection, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
++          response.end(request.method === 'HEAD' ? undefined : admission.rejection === 403 ? 'forbidden\n' : 'unauthorized\n')
++          return
++        }
++        await next()
++      })
++      webCtx.effect(() => webCtx.webServer.register({
++        kind: 'exact', path: CONNECT_PATH, auth: 'anonymous',
++        handler(_request, response) {
++          response.writeHead(401, { 'cache-control': 'no-store' })
++          response.end('unauthorized')
++        },
++      }), 'host-authentication-token: proxy mode connect reject')
++    })
++    ctx.on('webserver/entry-url', (baseUrl, entries) => {
++      entries.push({ label: 'dsh web', url: proxyAuth.authenticatedUrl(baseUrl), open: true })
++    })
++    return
++  }
+   const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, config.cookieMaxAgeDays)
+   const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+   const apiPeers = new Map<PeerScope['id'], PeerScope>()
+diff --git a/packages/host/authentication-token/src/trusted-proxy-auth.ts b/packages/host/authentication-token/src/trusted-proxy-auth.ts
+new file mode 100644
+index 00000000..975579da
+--- /dev/null
++++ b/packages/host/authentication-token/src/trusted-proxy-auth.ts
+@@ -0,0 +1,55 @@
++/** Per-request authentication for deployments with an authenticating reverse proxy. */
++
++import { timingSafeEqual } from 'node:crypto'
++import { readFile } from 'node:fs/promises'
++import { isAbsolute } from 'node:path'
++import type { ConnectionTrustRequest } from './types.ts'
++
++const PROXY_HEADER = 'x-dsh-proxy-secret'
++const SECRET_PATTERN = /^[a-f0-9]{64}$/u
++
++/** Exclusive proxy authentication: browser cookies and launch tokens grant no access. */
++export class TrustedProxyAuth {
++  private constructor(
++    private readonly secret: Buffer,
++  ) {}
++
++  /**
++   * Read a 256-bit lowercase hex key once at activation; malformed or unreadable files fail load.
++   * @param filename - absolute path to a private file, optionally ending in one newline.
++   * @returns an authentication owner that never mints browser credentials.
++   */
++  static async create(filename: string): Promise<TrustedProxyAuth> {
++    if (!isAbsolute(filename)) {
++      throw new Error('host-authentication-token: trustedProxySecretFile must be an absolute path')
++    }
++    const text = (await readFile(filename, 'utf8')).replace(/\r?\n$/u, '')
++    if (text.length !== 64 || !SECRET_PATTERN.test(text)) {
++      throw new Error('host-authentication-token: trustedProxySecretFile must contain exactly 64 lowercase hex characters')
++    }
++    return new TrustedProxyAuth(Buffer.from(text, 'ascii'))
++  }
++
++  /**
++   * Return a clean application URL without a local authentication token.
++   * @param baseUrl - browser URL whose authority and mount are preserved.
++   * @returns the URL with any token query removed.
++   */
++  authenticatedUrl(baseUrl: string): string {
++    const url = new URL(baseUrl)
++    url.searchParams.delete('token')
++    return url.href
++  }
++
++  /**
++   * Check the private proxy header in constant time after validating its fixed wire length.
++   * @param request - headers supplied by the authenticating proxy; duplicate values are refused.
++   * @returns true only for the configured proxy key, irrespective of cookies or query tokens.
++   */
++  isAuthenticated(request: ConnectionTrustRequest): boolean {
++    const headers = request.headers
++    const value = headers instanceof Headers ? headers.get(PROXY_HEADER) : headers[PROXY_HEADER]
++    if (typeof value !== 'string' || value.length !== 64 || !SECRET_PATTERN.test(value)) return false
++    return timingSafeEqual(Buffer.from(value, 'ascii'), this.secret)
++  }
++}
+diff --git a/packages/host/authentication-token/tests/trusted-proxy-auth.host.spec.ts b/packages/host/authentication-token/tests/trusted-proxy-auth.host.spec.ts
+new file mode 100644
+index 00000000..3c2aac49
+--- /dev/null
++++ b/packages/host/authentication-token/tests/trusted-proxy-auth.host.spec.ts
+@@ -0,0 +1,68 @@
++/** Exclusive proxy authentication credential validation and URL hygiene. */
++
++import { mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, describe, expect, it } from 'vitest'
++import { TrustedProxyAuth } from '../src/trusted-proxy-auth.ts'
++import type { ConnectionIndexRequest } from '../src/types.ts'
++
++const KEY = '0123456789abcdef'.repeat(4)
++const AUTHORITY = 'app.example:9162'
++const roots: string[] = []
++
++afterEach(async () => {
++  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
++})
++
++async function keyFile(contents = KEY): Promise<string> {
++  const root = await mkdtemp(join(tmpdir(), 'dsh-proxy-auth-'))
++  roots.push(root)
++  const filename = join(root, 'key')
++  await writeFile(filename, contents, { mode: 0o600 })
++  return filename
++}
++
++function request(headers: Record<string, string | string[]> = {}): ConnectionIndexRequest {
++  return { method: 'GET', url: '/', headers: { host: AUTHORITY, ...headers } }
++}
++
++describe('trusted proxy authentication', () => {
++  it('accepts a private header and strips any token query from the advertised URL', async () => {
++    const auth = await TrustedProxyAuth.create(await keyFile(KEY + '\n'))
++    expect(auth.isAuthenticated(request({ 'x-dsh-proxy-secret': KEY }))).toBe(true)
++    expect(auth.isAuthenticated({ headers: new Headers({ 'X-Dsh-Proxy-Secret': KEY }) })).toBe(true)
++    expect(auth.authenticatedUrl(`https://${AUTHORITY}/dsh/?token=old`)).toBe(`https://${AUTHORITY}/dsh/`)
++  })
++
++  it('rejects missing, wrong, malformed, and duplicate credentials without a cookie fallback', async () => {
++    const auth = await TrustedProxyAuth.create(await keyFile())
++    for (const value of [undefined, '', 'f'.repeat(64), KEY + '\n', KEY.toUpperCase(), [KEY, KEY], `${KEY}, ${KEY}`]) {
++      const req = { ...request({ cookie: 'dsh-auth-legacy=value', ...(value === undefined ? {} : { 'x-dsh-proxy-secret': value }) }), url: '/?token=legacy' }
++      expect(auth.isAuthenticated(req)).toBe(false)
++    }
++    expect(auth.isAuthenticated({ headers: new Headers() })).toBe(false)
++  })
++
++  it('fails activation for absent, relative, empty, short, or malformed key files', async () => {
++    await expect(TrustedProxyAuth.create('relative-key')).rejects.toThrow('absolute path')
++    const missing = await keyFile()
++    await rm(missing)
++    await expect(TrustedProxyAuth.create(missing)).rejects.toThrow()
++    for (const value of ['', 'a'.repeat(63), 'g'.repeat(64), KEY + '\n\n', ' ' + KEY]) {
++      await expect(TrustedProxyAuth.create(await keyFile(value))).rejects.toThrow('64 lowercase hex')
++    }
++  })
++
++  it('loads a key once and uses the rotated file only on a new activation', async () => {
++    const filename = await keyFile(KEY + '\r\n')
++    const first = await TrustedProxyAuth.create(filename)
++    const rotated = 'f'.repeat(64)
++    await writeFile(filename, rotated)
++    const second = await TrustedProxyAuth.create(filename)
++    expect(first.isAuthenticated(request({ 'x-dsh-proxy-secret': KEY }))).toBe(true)
++    expect(first.isAuthenticated(request({ 'x-dsh-proxy-secret': rotated }))).toBe(false)
++    expect(second.isAuthenticated(request({ 'x-dsh-proxy-secret': KEY }))).toBe(false)
++    expect(second.isAuthenticated(request({ 'x-dsh-proxy-secret': rotated }))).toBe(true)
++  })
++})
