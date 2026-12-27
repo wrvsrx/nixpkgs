@@ -65,6 +65,12 @@ stdenv.mkDerivation (finalAttrs: {
     libxdamage
   ];
 
+  # Vendored avsdk/librtmp.so links against nettle 3.x (libhogweed.so.6 / libnettle.so.8).
+  autoPatchelfIgnoreMissingDeps = [
+    "libhogweed.so.6"
+    "libnettle.so.8"
+  ];
+
   dontWrapGApps = true;
 
   runtimeDependencies = map lib.getLib [
