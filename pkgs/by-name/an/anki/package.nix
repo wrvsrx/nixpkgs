@@ -92,6 +92,7 @@ let
       jinja2
       jsonschema-specifications
       markupsafe
+      meteorjson
       packaging
       pip
       pysocks
